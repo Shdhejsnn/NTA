@@ -10,6 +10,7 @@ from time import time
 
 DB_PATH = Path(__file__).parent / "network_traffic.db"
 ALERT_GROUP_LOOKBACK_SECONDS = 60 * 60
+DOMAIN_RISK_DECAY_HALF_LIFE_SECONDS = 6 * 60 * 60
 
 
 def get_connection():
@@ -352,17 +353,33 @@ def update_alert(alert_id, status=None, owner=None, notes=None, resolution=None)
     return fetch_alert_by_id(alert_id)
 
 
-def fetch_alert_status_breakdown(range_seconds=3600):
-    conn = get_connection()
-    rows = conn.execute(
-        """
+def fetch_alert_status_breakdown(range_seconds=3600, query=None, severity=None):
+    sql = """
         SELECT status, COUNT(*) AS count
         FROM alerts
         WHERE COALESCE(last_seen, timestamp, 0) >= ?
-        GROUP BY status
-        """,
-        (time() - range_seconds,),
-    ).fetchall()
+    """
+    params = [time() - range_seconds]
+    if severity and severity != "all":
+        sql += " AND severity = ?"
+        params.append(severity)
+    if query:
+        like = f"%{query}%"
+        sql += """
+            AND (
+                alert_type LIKE ?
+                OR reason LIKE ?
+                OR COALESCE(src_ip, '') LIKE ?
+                OR COALESCE(dst_ip, '') LIKE ?
+                OR COALESCE(owner, '') LIKE ?
+                OR COALESCE(notes, '') LIKE ?
+            )
+        """
+        params.extend([like, like, like, like, like, like])
+    sql += " GROUP BY status"
+
+    conn = get_connection()
+    rows = conn.execute(sql, params).fetchall()
     conn.close()
     result = {"new": 0, "acknowledged": 0, "investigating": 0, "resolved": 0, "false_positive": 0}
     for row in rows:
@@ -505,7 +522,7 @@ def upsert_domain_risk(target, category, risk_score, reason):
     conn = get_connection()
     existing = conn.execute(
         """
-        SELECT target, category, risk_score
+        SELECT target, category, risk_score, last_seen
         FROM domain_risk_intelligence
         WHERE target = ?
         """,
@@ -514,11 +531,16 @@ def upsert_domain_risk(target, category, risk_score, reason):
 
     if existing:
         category_rank = {"safe": 1, "moderate": 2, "high": 3}
-        existing_category = existing["category"] or "safe"
-        final_category = category
-        if category_rank.get(existing_category, 0) > category_rank.get(category, 0):
-            final_category = existing_category
-        final_score = max(int(existing["risk_score"] or 0), int(risk_score or 0))
+        existing_score = _decayed_domain_score(
+            int(existing["risk_score"] or 0),
+            float(existing["last_seen"] or now),
+            now,
+        )
+        incoming_score = int(risk_score or 0)
+        final_score = max(existing_score, incoming_score)
+        final_category = _category_for_domain_score(final_score)
+        if category_rank.get(category, 0) > category_rank.get(final_category, 0):
+            final_category = category
         conn.execute(
             """
             UPDATE domain_risk_intelligence
@@ -560,38 +582,123 @@ def fetch_domain_risk(target):
         (target,),
     ).fetchone()
     conn.close()
-    return dict(row) if row else None
+    if not row:
+        return None
+
+    record = dict(row)
+    decayed_score = _decayed_domain_score(
+        int(record.get("risk_score") or 0),
+        float(record.get("last_seen") or time()),
+        time(),
+    )
+    record["risk_score"] = decayed_score
+    record["category"] = _category_for_domain_score(decayed_score)
+    return record
 
 
-def fetch_dashboard_summary(range_seconds=3600):
+def _decayed_domain_score(score, last_seen, now):
+    age = max(now - last_seen, 0)
+    if age <= 0:
+        return int(score)
+    decay_factor = 0.5 ** (age / DOMAIN_RISK_DECAY_HALF_LIFE_SECONDS)
+    return int(round(max(score * decay_factor, 0)))
+
+
+def _category_for_domain_score(score):
+    if score >= 70:
+        return "high"
+    if score >= 40:
+        return "moderate"
+    return "safe"
+
+
+def _packet_filter_clause(range_seconds, query=None, protocol=None, alias=None):
+    prefix = f"{alias}." if alias else ""
+    sql = f"{prefix}timestamp >= ?"
+    params = [time() - range_seconds]
+
+    if protocol and protocol != "all":
+        sql += f" AND {prefix}protocol = ?"
+        params.append(protocol)
+    if query:
+        like = f"%{query}%"
+        sql += f"""
+            AND (
+                COALESCE({prefix}src_ip, '') LIKE ?
+                OR COALESCE({prefix}dst_ip, '') LIKE ?
+                OR COALESCE({prefix}domain, '') LIKE ?
+                OR COALESCE({prefix}protocol, '') LIKE ?
+            )
+        """
+        params.extend([like, like, like, like])
+
+    return sql, params
+
+
+def fetch_dashboard_summary(range_seconds=3600, query=None, protocol=None, status=None, severity=None):
     cutoff = time() - range_seconds
     conn = get_connection()
+    packet_where, packet_params = _packet_filter_clause(range_seconds, query=query, protocol=protocol)
     packet_row = conn.execute(
-        """
+        f"""
         SELECT
             COUNT(*) AS packet_count,
             COALESCE(SUM(size), 0) AS total_bytes,
-            COUNT(DISTINCT src_ip) + COUNT(DISTINCT dst_ip) AS host_touch_count,
             COUNT(DISTINCT domain) AS unique_domains
         FROM packets
-        WHERE timestamp >= ?
+        WHERE {packet_where}
         """,
-        (cutoff,),
+        packet_params,
     ).fetchone()
-    alert_row = conn.execute(
-        """
+
+    host_params = list(packet_params) + list(packet_params)
+    host_row = conn.execute(
+        f"""
+        SELECT COUNT(DISTINCT ip) AS host_touch_count
+        FROM (
+            SELECT src_ip AS ip FROM packets WHERE {packet_where} AND src_ip IS NOT NULL
+            UNION
+            SELECT dst_ip AS ip FROM packets WHERE {packet_where} AND dst_ip IS NOT NULL
+        )
+        """,
+        host_params,
+    ).fetchone()
+
+    alert_sql = """
         SELECT COUNT(*) AS alert_count
         FROM alerts
         WHERE COALESCE(last_seen, timestamp, 0) >= ?
-        """,
-        (cutoff,),
+    """
+    alert_params = [cutoff]
+    if status and status != "all":
+        alert_sql += " AND status = ?"
+        alert_params.append(status)
+    if severity and severity != "all":
+        alert_sql += " AND severity = ?"
+        alert_params.append(severity)
+    if query:
+        like = f"%{query}%"
+        alert_sql += """
+            AND (
+                alert_type LIKE ?
+                OR reason LIKE ?
+                OR COALESCE(src_ip, '') LIKE ?
+                OR COALESCE(dst_ip, '') LIKE ?
+                OR COALESCE(owner, '') LIKE ?
+                OR COALESCE(notes, '') LIKE ?
+            )
+        """
+        alert_params.extend([like, like, like, like, like, like])
+    alert_row = conn.execute(
+        alert_sql,
+        alert_params,
     ).fetchone()
     conn.close()
 
     return {
         "packet_count": packet_row["packet_count"] if packet_row else 0,
         "total_bytes": packet_row["total_bytes"] if packet_row else 0,
-        "host_touch_count": packet_row["host_touch_count"] if packet_row else 0,
+        "host_touch_count": host_row["host_touch_count"] if host_row else 0,
         "unique_domains": packet_row["unique_domains"] if packet_row else 0,
         "alert_count": alert_row["alert_count"] if alert_row else 0,
     }
@@ -623,22 +730,24 @@ def fetch_live_risk_metrics(current_packet_count=30, baseline_packet_count=90):
     current = _packet_group_metrics(current_packets)
     baseline = _packet_group_metrics(baseline_packets)
     current["newest_packet_age"] = max(time() - current["newest_timestamp"], 0) if current["newest_timestamp"] else None
+    baseline_ready = len(baseline_packets) >= max(int(baseline_packet_count * 0.5), 1)
 
     current_rate = current["packet_rate"]
     baseline_rate = baseline["packet_rate"]
     current_byte_rate = current["byte_rate"]
     baseline_byte_rate = baseline["byte_rate"]
 
-    current["packet_rate_ratio"] = _safe_ratio(current_rate, baseline_rate)
-    current["byte_rate_ratio"] = _safe_ratio(current_byte_rate, baseline_byte_rate)
+    current["packet_rate_ratio"] = _safe_ratio(current_rate, baseline_rate) if baseline_ready else 1.0
+    current["byte_rate_ratio"] = _safe_ratio(current_byte_rate, baseline_byte_rate) if baseline_ready else 1.0
     current["top_target_ratio"] = _safe_ratio(
         current["top_target_count"],
         max(baseline["top_target_count"], 1),
-    )
+    ) if baseline_ready else 1.0
 
     return {
         "current": current,
         "baseline": baseline,
+        "baseline_ready": baseline_ready,
     }
 
 
@@ -707,17 +816,17 @@ def _safe_ratio(current_value, baseline_value):
     return current_value / baseline_value
 
 
-def fetch_traffic_timeline(range_seconds=3600, bucket_seconds=300):
-    cutoff = time() - range_seconds
+def fetch_traffic_timeline(range_seconds=3600, bucket_seconds=300, query=None, protocol=None):
+    packet_where, params = _packet_filter_clause(range_seconds, query=query, protocol=protocol)
     conn = get_connection()
     rows = conn.execute(
-        """
+        f"""
         SELECT timestamp, size
         FROM packets
-        WHERE timestamp >= ?
+        WHERE {packet_where}
         ORDER BY timestamp ASC
         """,
-        (cutoff,),
+        params,
     ).fetchall()
     conn.close()
 
@@ -733,18 +842,37 @@ def fetch_traffic_timeline(range_seconds=3600, bucket_seconds=300):
     ]
 
 
-def fetch_alert_timeline(range_seconds=3600, bucket_seconds=300):
+def fetch_alert_timeline(range_seconds=3600, bucket_seconds=300, query=None, status=None, severity=None):
     cutoff = time() - range_seconds
-    conn = get_connection()
-    rows = conn.execute(
-        """
+    sql = """
         SELECT COALESCE(last_seen, timestamp, 0) AS seen_at, severity
         FROM alerts
         WHERE COALESCE(last_seen, timestamp, 0) >= ?
-        ORDER BY seen_at ASC
-        """,
-        (cutoff,),
-    ).fetchall()
+    """
+    params = [cutoff]
+    if status and status != "all":
+        sql += " AND status = ?"
+        params.append(status)
+    if severity and severity != "all":
+        sql += " AND severity = ?"
+        params.append(severity)
+    if query:
+        like = f"%{query}%"
+        sql += """
+            AND (
+                alert_type LIKE ?
+                OR reason LIKE ?
+                OR COALESCE(src_ip, '') LIKE ?
+                OR COALESCE(dst_ip, '') LIKE ?
+                OR COALESCE(owner, '') LIKE ?
+                OR COALESCE(notes, '') LIKE ?
+            )
+        """
+        params.extend([like, like, like, like, like, like])
+    sql += " ORDER BY seen_at ASC"
+
+    conn = get_connection()
+    rows = conn.execute(sql, params).fetchall()
     conn.close()
 
     buckets = defaultdict(lambda: {"count": 0, "high": 0, "medium": 0, "low": 0})
@@ -767,43 +895,46 @@ def fetch_alert_timeline(range_seconds=3600, bucket_seconds=300):
     ]
 
 
-def fetch_protocol_mix(range_seconds=3600):
+def fetch_protocol_mix(range_seconds=3600, query=None, protocol=None):
+    packet_where, params = _packet_filter_clause(range_seconds, query=query, protocol=protocol)
     conn = get_connection()
     rows = conn.execute(
-        """
+        f"""
         SELECT COALESCE(protocol, 'OTHER') AS protocol, COUNT(*) AS count
         FROM packets
-        WHERE timestamp >= ?
+        WHERE {packet_where}
         GROUP BY protocol
         ORDER BY count DESC
         """,
-        (time() - range_seconds,),
+        params,
     ).fetchall()
     conn.close()
     return [dict(row) for row in rows]
 
 
-def fetch_top_domains(range_seconds=3600, limit=8):
+def fetch_top_domains(range_seconds=3600, limit=8, query=None, protocol=None):
+    packet_where, params = _packet_filter_clause(range_seconds, query=query, protocol=protocol)
+    params.append(limit)
     conn = get_connection()
     rows = conn.execute(
-        """
+        f"""
         SELECT domain, COUNT(*) AS count
         FROM packets
-        WHERE timestamp >= ?
+        WHERE {packet_where}
           AND domain IS NOT NULL
           AND domain != ''
         GROUP BY domain
         ORDER BY count DESC
         LIMIT ?
         """,
-        (time() - range_seconds, limit),
+        params,
     ).fetchall()
     conn.close()
     return [dict(row) for row in rows]
 
 
-def fetch_host_inventory(range_seconds=3600, limit=50, query=None):
-    rows = _fetch_packet_rows_for_range(range_seconds, query=query)
+def fetch_host_inventory(range_seconds=3600, limit=50, query=None, protocol=None):
+    rows = _fetch_packet_rows_for_range(range_seconds, query=query, protocol=protocol)
     host_profiles = fetch_host_profiles()
     alert_counts = _fetch_host_alert_counts(range_seconds)
 
@@ -984,7 +1115,7 @@ def _row_to_alert_dict(row):
     return data
 
 
-def _fetch_packet_rows_for_range(range_seconds, query=None, host_ip=None):
+def _fetch_packet_rows_for_range(range_seconds, query=None, host_ip=None, protocol=None):
     conn = get_connection()
     sql = """
         SELECT timestamp, src_ip, dst_ip, protocol, src_port, dst_port, size, domain
@@ -992,6 +1123,9 @@ def _fetch_packet_rows_for_range(range_seconds, query=None, host_ip=None):
         WHERE timestamp >= ?
     """
     params = [time() - range_seconds]
+    if protocol and protocol != "all":
+        sql += " AND protocol = ?"
+        params.append(protocol)
     if query:
         like = f"%{query}%"
         sql += """

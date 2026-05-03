@@ -164,8 +164,9 @@ function renderSummary(data) {
   const breakdown = data.status_breakdown || {};
   const detectorBreakdown = risk.detector_breakdown || {};
   const topTarget = detectorBreakdown.top_target || "live traffic";
+  const riskState = detectorBreakdown.risk_frozen ? "Frozen" : (risk.level ?? "Low");
   const riskNote =
-    `${risk.level ?? "Low"} | traffic ${detectorBreakdown.traffic_score ?? 0}` +
+    `${riskState} | traffic ${detectorBreakdown.traffic_score ?? 0}` +
     ` | ${topTarget}`;
 
   renderRisk(risk.score ?? 0, riskNote);

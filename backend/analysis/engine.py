@@ -34,7 +34,25 @@ _LOCK = Lock()
 _LAST_RUN = 0.0
 _SEEN_ALERT_KEYS = set()
 RECENT_WINDOW_LOOKBACK_SECONDS = 60
+LIVE_FLOW_LOOKBACK_SECONDS = 120
 ML_RECENT_WINDOWS = 12
+RISK_LEVEL_THRESHOLDS = {
+    "moderate": 40,
+    "high": 70,
+}
+ALERT_RISK_WEIGHTS = {
+    "rule": {"High": 22, "Medium": 10, "Low": 4},
+    "statistical": {"High": 14, "Medium": 8, "Low": 3},
+    "ml_correlated": 5,
+    "ml_standalone": 2,
+}
+ALERT_RISK_CAPS = {
+    "ml_only": 25,
+    "statistical_only": 45,
+    "no_high_rule_alerts": 60,
+    "deterministic_alerts": 90,
+    "overall": 100,
+}
 
 ALERT_EXPLANATIONS = {
     "Possible Port Scan": {
@@ -90,6 +108,16 @@ def _dedupe_alerts(alerts):
     return new_alerts
 
 
+def reset_detection_state():
+    """
+    Clears process-local detection memory after history resets.
+    """
+    global _LAST_RUN, _SEEN_ALERT_KEYS
+    with _LOCK:
+        _LAST_RUN = 0.0
+        _SEEN_ALERT_KEYS = set()
+
+
 def run_detectors(flows):
     """
     Runs both rule-based and statistical detectors on the same flows.
@@ -118,7 +146,7 @@ def run_detection_cycle(force=False):
         if not force and (now - _LAST_RUN) < TIME_WINDOW:
             return []
 
-        flows = build_flows()
+        flows = build_flows(lookback_seconds=LIVE_FLOW_LOOKBACK_SECONDS)
         alerts = run_detectors(flows)
         new_alerts = _dedupe_alerts(alerts)
 
@@ -146,9 +174,12 @@ def _filter_recent_alerts(alerts, latest_window, lookback_seconds=RECENT_WINDOW_
 
 def calculate_risk_from_alerts(alerts):
     """
-    Calibrated score: weighted recent alerts with category caps.
+    Deterministic alert risk score.
+
+    Rule alerts are the strongest signal, statistical alerts are supporting
+    volume context, and ML anomalies only raise the score meaningfully when
+    they correlate with deterministic alerts.
     """
-    severity_weight = {"High": 18, "Medium": 8, "Low": 3}
     rule_alerts = [a for a in alerts if a["type"] not in ("Traffic Spike", "ML Anomaly (Isolation Forest)")]
     stat_alerts = [a for a in alerts if a["type"] == "Traffic Spike"]
     ml_alerts = [a for a in alerts if "ML Anomaly" in a["type"]]
@@ -156,39 +187,45 @@ def calculate_risk_from_alerts(alerts):
     rule_count = len(rule_alerts)
     stat_count = len(stat_alerts)
     ml_count = len(ml_alerts)
+    high_rule_count = sum(1 for a in rule_alerts if a.get("severity") == "High")
 
-    rule_score = sum(severity_weight.get(a.get("severity"), 0) for a in rule_alerts)
-    stat_score = int(sum(severity_weight.get(a.get("severity"), 0) for a in stat_alerts) * 0.7)
+    rule_score = sum(ALERT_RISK_WEIGHTS["rule"].get(a.get("severity"), 0) for a in rule_alerts)
+    stat_score = sum(ALERT_RISK_WEIGHTS["statistical"].get(a.get("severity"), 0) for a in stat_alerts)
 
-    # ML is anomaly-only; keep it as supportive signal unless corroborated.
+    # ML is anomaly-only; keep it supportive unless corroborated.
     if (rule_count + stat_count) > 0:
-        ml_score = min(ml_count * 3, 15)
+        ml_score = min(ml_count * ALERT_RISK_WEIGHTS["ml_correlated"], 15)
     else:
-        ml_score = min(ml_count * 1, 8)
+        ml_score = min(ml_count * ALERT_RISK_WEIGHTS["ml_standalone"], 8)
 
     score = rule_score + stat_score + ml_score
 
-    # Additional caps for practical interpretability.
     if rule_count == 0 and stat_count == 0:
-        score = min(score, 25)
+        score = min(score, ALERT_RISK_CAPS["ml_only"])
     elif rule_count == 0:
-        score = min(score, 45)
+        score = min(score, ALERT_RISK_CAPS["statistical_only"])
+    elif high_rule_count == 0:
+        score = min(score, ALERT_RISK_CAPS["no_high_rule_alerts"])
     else:
-        score = min(score, 85)
+        score = min(score, ALERT_RISK_CAPS["deterministic_alerts"])
 
     level = risk_level_for_score(score)
 
-    return int(min(score, 100)), level, {
+    return int(min(score, ALERT_RISK_CAPS["overall"])), level, {
         "rule_alerts": rule_count,
+        "high_rule_alerts": high_rule_count,
         "statistical_alerts": stat_count,
         "ml_alerts": ml_count,
+        "rule_score": int(rule_score),
+        "statistical_score": int(stat_score),
+        "ml_score": int(ml_score),
     }
 
 
 def risk_level_for_score(score):
-    if score < 40:
+    if score < RISK_LEVEL_THRESHOLDS["moderate"]:
         return "Low"
-    if score < 70:
+    if score < RISK_LEVEL_THRESHOLDS["high"]:
         return "Moderate"
     return "High"
 
@@ -219,12 +256,17 @@ def _build_threat_insights(alerts):
     return insights
 
 
-def analyze_current_flows(store_alerts=True, persist_features_for_ml=True, auto_train_ml=True):
+def analyze_current_flows(
+    store_alerts=True,
+    persist_features_for_ml=True,
+    auto_train_ml=True,
+    flow_lookback_seconds=LIVE_FLOW_LOOKBACK_SECONDS,
+):
     """
     Runs rule-based + statistical analysis on current flows
     and returns alerts + a risk score.
     """
-    flows = build_flows()
+    flows = build_flows(lookback_seconds=flow_lookback_seconds)
     rule_alerts = (
         detect_port_scan(flows)
         + detect_dos_burst(flows)
@@ -261,7 +303,7 @@ def analyze_current_flows(store_alerts=True, persist_features_for_ml=True, auto_
     recent_stat_alerts = _filter_recent_alerts(stat_alerts, latest_flow_window)
     recent_alerts = recent_rule_alerts + recent_stat_alerts + ml_alerts
 
-    new_alerts = _dedupe_alerts(recent_alerts)
+    new_alerts = _dedupe_alerts(recent_alerts) if store_alerts else list(recent_alerts)
 
     if store_alerts:
         for alert in new_alerts:

@@ -9,12 +9,20 @@ This module focuses on BEHAVIOR, not signatures.
 """
 
 import statistics
+from ipaddress import ip_address
 
 # Absolute minimum packets required to consider a spike
 MIN_PACKET_THRESHOLD = 60
 
 # Multiplier over average traffic to qualify as abnormal
 PACKET_SPIKE_MULTIPLIER = 3
+
+
+def _is_private_ip(value):
+    try:
+        return ip_address(value).is_private
+    except ValueError:
+        return False
 
 
 def detect_traffic_spike(flows):
@@ -43,19 +51,28 @@ def detect_traffic_spike(flows):
 
     for (src_ip, dst_ip, window_start), flow in flows.items():
         packet_count = flow["packet_count"]
+        src_private = _is_private_ip(src_ip)
+        dst_private = _is_private_ip(dst_ip)
+
+        # Local gateway chatter and inbound CDN/download payload bursts are common
+        # during normal browsing. Keep spike alerts focused on client-originated
+        # outbound bursts, such as repeated curl requests to a public test site.
+        if dst_private or not src_private:
+            continue
 
         # Statistical + absolute threshold check
         if (
             packet_count >= MIN_PACKET_THRESHOLD
             and packet_count > avg_packets * PACKET_SPIKE_MULTIPLIER
         ):
+            target = flow.get("top_domain") or dst_ip
             alert = {
                 "type": "Traffic Spike",
                 "src_ip": src_ip,
                 "dst_ip": dst_ip,
                 "severity": "Medium",
                 "reason": (
-                    f"Packet count {packet_count} exceeds "
+                    f"Packet count {packet_count} for {target} exceeds "
                     f"normal average {avg_packets:.2f}"
                 ),
                 "time_window": window_start

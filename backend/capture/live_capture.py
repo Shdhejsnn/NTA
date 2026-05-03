@@ -29,6 +29,16 @@ def _normalize_domain(name):
     return name.rstrip(".").lower()
 
 
+def reset_capture_enrichment_state():
+    """
+    Clears process-local domain and partial-payload caches.
+    """
+    _IP_TO_DOMAIN.clear()
+    _TLS_BUFFER.clear()
+    _TLS_BUFFER_TS.clear()
+    _HTTP_BUFFER.clear()
+
+
 def _update_dns_mappings(packet):
     if DNS not in packet:
         return

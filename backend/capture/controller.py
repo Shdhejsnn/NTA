@@ -10,8 +10,8 @@ from time import time
 
 from scapy.all import AsyncSniffer
 
-from analysis.engine import auto_train_ml_with_terminal_report
-from capture.live_capture import process_packet
+from analysis.engine import auto_train_ml_with_terminal_report, reset_detection_state
+from capture.live_capture import process_packet, reset_capture_enrichment_state
 from storage.database import clear_packets_and_alerts, get_packet_count
 
 
@@ -66,6 +66,11 @@ def get_status():
     }
 
 
+def reset_runtime_state():
+    reset_detection_state()
+    reset_capture_enrichment_state()
+
+
 def restart_capture(clear_history=False):
     """
     Restarts capture and optionally clears stored history.
@@ -74,5 +79,6 @@ def restart_capture(clear_history=False):
     stop_capture()
     if clear_history:
         clear_packets_and_alerts(clear_features=True)
+        reset_runtime_state()
     start_capture()
     return is_running()
